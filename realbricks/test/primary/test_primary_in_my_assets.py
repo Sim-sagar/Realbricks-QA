@@ -3,7 +3,7 @@ are safe on shared staging. Cases that need a Pending primary order live in the 
 import pytest
 from decimal import Decimal
 from playwright.sync_api import Page, expect
-from realbricks.Configs.constants import SPARE_SECONDARY_USER, PORTFOLIO_URL
+from realbricks.Configs.constants import BASE_URL, INITIAL_SHARE_PRICE, SPARE_SECONDARY_USER, PORTFOLIO_URL
 from realbricks.Page.login_flow import login_User
 from realbricks.Page.my_assets_page import PortfolioAssets, money
 from realbricks.Utils.primary_helpers import load_user, login, my_assets_rows, portfolio_card, portfolio_open_orders
@@ -199,3 +199,78 @@ def test_tc_pm_03_pending_and_completed_orders_in_one_property(page: Page):
     invested = sum(money(r["Total Value"]) for r in my_assets_rows(page))
     wallet = portfolio_card(page, "Available Wallet Balance")
     assert portfolio_card(page, "Total Account Value") == invested + wallet
+
+
+# ── Completed primary orders ──
+# TC-007, TC-011 and TC-025 need a settled AND a pending order in one property: test_tc_pm_03 above covers them.
+
+def _recorded_order():
+    user = load_user()
+    order = user.get("worked_order")
+    if not order:
+        pytest.skip("No recorded primary order: run test_primary_buy_new_user first")
+    return user, order
+
+
+class TestCompletedPrimaryOrder:
+    def test_completed_order_moved_from_open_orders_to_my_assets(self, page: Page):
+        """TC-002, TC-009, TC-029 (end state only: the settlement itself is done by hand in Dwolla)."""
+        user, order = _recorded_order()
+        login(page, user)
+        assets = PortfolioAssets(page).open()
+        name, shares = order["property"], order["shares"]
+        if any(r["Property"] == name and int(r["Quantity"]) == shares for r in portfolio_open_orders(page)):
+            pytest.skip(f"The order for {name} is still pending: approve it in Dwolla first")
+        rows = [r for r in assets.asset_rows() if r["Property"] == name]
+        assert len(rows) == 1, f"expected one My Assets row for {name}, got {len(rows)}"
+        row = rows[0]
+        assert row["Market Type"] == "Primary", row
+        assert int(money(row["Quantity"])) == shares, row
+        assert money(row["Avg Price Paid"]) == Decimal(str(INITIAL_SHARE_PRICE)), row
+        assert money(row["Total Value"]) == Decimal(str(INITIAL_SHARE_PRICE)) * shares, row
+
+    def test_primary_rows_show_zero_total_gain(self, user_for_every_transaction: Page):
+        """TC-016 - Total Gain is $0 for primary holdings."""
+        rows = _rows_by_market(PortfolioAssets(user_for_every_transaction).open(), "Primary")
+        assert rows, "this user is expected to hold primary shares"
+        wrong = {r["Property"]: r["Total Gain"] for r in rows if money(r["Total Gain"]) != 0}
+        assert not wrong, wrong
+
+    def test_portfolio_volume_adds_up_to_100_percent(self, user_for_every_transaction: Page):
+        """TC-014 - Portfolio Volume totals 100%. Each row is rounded to 2 decimals, so allow 0.005 per row."""
+        rows = PortfolioAssets(user_for_every_transaction).open().asset_rows()
+        total = sum(money(r["Portfolio Volume"]) for r in rows)
+        assert abs(total - 100) <= Decimal("0.005") * len(rows), f"{total}% over {len(rows)} rows"
+
+    def test_market_type_pills(self, logged_in_page: Page):
+        """TC-022 - each row's pill says Primary or Secondary and uses the matching style."""
+        assets = PortfolioAssets(logged_in_page).open()
+        column = assets.headers().index("Market Type")
+        seen = set()
+        for row in assets.asset_rows():
+            kind = row["Market Type"]
+            assert kind in ("Primary", "Secondary"), row
+            pill = row["_row"].locator("td").nth(column).locator(".market-type-tag")
+            expect(pill).to_have_class(f"market-type-tag market-type-tag--{kind.lower()}")
+            seen.add(kind)
+        assert seen == {"Primary", "Secondary"}, f"this user is expected to hold both kinds, saw {seen}"
+
+    def test_each_property_has_one_row(self, logged_in_page: Page):
+        """TC-010 (partial) - no property is listed twice. The full case needs one property held in both markets."""
+        names = [r["Property"] for r in PortfolioAssets(logged_in_page).open().asset_rows()]
+        assert len(names) == len(set(names)), names
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError,
+                       reason="TC-020: the asset page of a primary holding shows Sell. To be confirmed with product.")
+    def test_primary_asset_page_offers_no_sell(self, page: Page):
+        """TC-020 - a primary holding cannot be sold, including by opening its asset page directly. Never submits."""
+        user, order = _recorded_order()
+        login(page, user)
+        PortfolioAssets(page).open()
+        page.goto(f"{BASE_URL}/portfolio/assets/{order['property_id']}", wait_until="domcontentloaded")
+        expect(page.get_by_text("Investment summary")).to_be_visible(timeout=60_000)
+        expect(page.get_by_role("button", name="Sell", exact=True)).to_have_count(0)
+
+    @pytest.mark.skip(reason="TC-015: My Assets has no 'Last Price' column any more (it shows Avg Price Paid)")
+    def test_primary_row_last_price_is_offering_price(self):
+        """TC-015 - a primary row's Last Price is the offering price."""
